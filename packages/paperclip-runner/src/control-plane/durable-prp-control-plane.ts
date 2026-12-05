@@ -1,6 +1,6 @@
 import { safeErrorCauseCode } from "./safe-error-cause.js";
 import { AGENT_OBSERVABILITY_ENV_KEYS } from "../drivers/agent-observability.js";
-import { configuredEnvironment } from "../configured-environment.js";
+import { CERTIFICATE_ENVIRONMENT_KEYS, configuredEnvironment } from "../configured-environment.js";
 import { spawn } from "node:child_process";
 import {
   createCipheriv,
@@ -47,6 +47,7 @@ import {
   type DurableWarmRunTransition,
 } from "./prp-transport-types.js";
 import { crashPoint } from "../crash-point.js";
+import { runnerVersionCanResume } from "../contracts/runner-version.js";
 
 const protocol = "paperclip.runner";
 export const RUNNER_PRP_PROTOCOL_MIN = 1;
@@ -64,7 +65,13 @@ const transitionCoreStateSchema =
 const maxFrameBytes = 1024 * 1024;
 // Secure frames hex-encode ciphertext. Reserve envelope/tag space as well.
 const maxCommandBytes = Math.floor((maxFrameBytes - 4 * 1024) / 2);
+const RUN_ATTACH_ENVELOPE_BYTES = 32 * 1024;
 const maxCommands = 500;
+const retirementCommandTypes = new Set([
+  "turn.stop", "runner.drain", "runner.suspend", "runner.shutdown", "session.close", "session.destroy", "run.cancel",
+]);
+const retirementCommandReserve = 64;
+const maxJournalCommands = maxCommands + retirementCommandReserve;
 const maxCommandsAtAttach = 32;
 const maxEventsPerAck = 64;
 class CommandJournalLimitError extends Error {
@@ -293,6 +300,12 @@ export class SemanticToolNotDispatchedError extends Error {
   }
 }
 
+export class SemanticToolHandedOffError extends Error {
+  constructor() {
+    super("semantic_tool_handed_off");
+  }
+}
+
 export interface DurablePrpControlPlaneOptions {
   stateDirectory: string;
   identity: DurableRecoveryIdentity;
@@ -402,23 +415,72 @@ function evictionCandidate(state: StoredCoreState): number {
 
 function checkpointChanges(records: ReadonlyMap<string, string>, runId: string, previous?: DurablePrpCheckpoint) {
   const reset = !previous || previous.runId !== runId;
-  return {
-    changedRecords: new Map([...records].filter(([key, value]) => reset || previous.records.get(key) !== value)),
-    removedRecords: reset ? [] : [...previous.records.keys()].filter(key => !records.has(key)),
-    reset,
-  };
+  if (reset) return { changedRecords: new Map(records), removedRecords: [], reset };
+  // Unchanged records keep the same string, so most comparisons are by reference.
+  const changedRecords = new Map<string, string>();
+  for (const [key, value] of records) if (previous.records.get(key) !== value) changedRecords.set(key, value);
+  const removedRecords: string[] = [];
+  for (const key of previous.records.keys()) if (!records.has(key)) removedRecords.push(key);
+  return { changedRecords, removedRecords, reset };
 }
 
-function captureCheckpoint(state: StoredCoreState, runnerVersion: string, runnerDigest: string): DurablePrpCheckpoint {
+/**
+ * Reuses the JSON of a command or event record while the record is unchanged,
+ * so a checkpoint serialises only what changed since the last one, not the
+ * whole journal. Commands and events are flat: their fields are edited in place
+ * (status, result, controllerSeq), but their nested payload, result and
+ * envelope objects are owned copies that are replaced, never edited. The JSON
+ * is therefore reused only while the record has the same keys, in the same
+ * order, with identical values.
+ */
+class CheckpointRecordCache {
+  #entries = new WeakMap<object, CheckpointRecord>();
+
+  /** The record's part name and JSON. The name derives from a field, so it is reused with the JSON. */
+  record(prefix: "command:" | "event:", sequence: number, value: object): CheckpointRecord {
+    const entry = this.#entries.get(value);
+    if (entry && sameRecordFields(value, entry.fields)) return entry;
+    const fields: unknown[] = [];
+    for (const key in value) fields.push(key, (value as Record<string, unknown>)[key]);
+    const created = { key: `${prefix}${sequence}`, json: JSON.stringify(value), fields };
+    this.#entries.set(value, created);
+    return created;
+  }
+}
+
+type CheckpointRecord = { readonly key: string; readonly json: string; readonly fields: readonly unknown[] };
+
+function sameRecordFields(value: object, fields: readonly unknown[]): boolean {
+  let index = 0;
+  for (const key in value) {
+    if (fields[index] !== key || fields[index + 1] !== (value as Record<string, unknown>)[key]) return false;
+    index += 2;
+  }
+  return index === fields.length;
+}
+
+function uncachedRecord(prefix: "command:" | "event:", sequence: number, value: object): Omit<CheckpointRecord, "fields"> {
+  return { key: `${prefix}${sequence}`, json: JSON.stringify(value) };
+}
+
+function captureCheckpoint(state: StoredCoreState, runnerVersion: string, runnerDigest: string,
+  cache?: CheckpointRecordCache): DurablePrpCheckpoint {
   const runId = checkpointRunId(state);
   const records = new Map<string, string>();
+  const record = cache ? cache.record.bind(cache) : uncachedRecord;
   const { commands, committedEvents, ackedSourceSeq: _cursor, replayDeliveries: _replays, stagedRunAttachment, ...metadata } = state;
   const stagedDescriptor = stagedRunAttachment ? (({ runAttachTemplate: _template, ...descriptor }) => descriptor)(stagedRunAttachment) : undefined;
   if (stagedRunAttachment?.commandId === null) records.set("staged-attachment-template", JSON.stringify(stagedRunAttachment.runAttachTemplate));
   const latestUsage = committedEvents.findLast(event => event.eventType === "usage.reported");
   const recoveryEvents = committedEvents.filter(event => !isStreamingEvent(event) || event === latestUsage);
-  for (const command of commands) records.set(`command:${command.controllerSeq}`, JSON.stringify(command));
-  for (const event of recoveryEvents) records.set(`event:${event.sourceSeq}`, JSON.stringify(event));
+  for (const command of commands) {
+    const { key, json } = record("command:", command.controllerSeq, command);
+    records.set(key, json);
+  }
+  for (const event of recoveryEvents) {
+    const { key, json } = record("event:", event.sourceSeq, event);
+    records.set(key, json);
+  }
   const header: CheckpointHeader = { schema: "paperclip.runner.controller-checkpoint.v2",
     runnerVersion, runnerDigest, state: { ...metadata, ...(stagedDescriptor ? { stagedRunAttachment: stagedDescriptor } : {}), checkpointEventPolicy: "control-v1" } };
   records.set("header", JSON.stringify(header));
@@ -426,7 +488,9 @@ function captureCheckpoint(state: StoredCoreState, runnerVersion: string, runner
     commandCount: commands.length, eventCount: recoveryEvents.length }));
   const maintenance = new Set(["turn.stop", "runner.drain", "runner.suspend", "session.snapshot", "session.close"]);
   return {
-    runnerVersion, runnerDigest, runId, records, ...checkpointChanges(records, runId),
+    // The controller replaces this full write set with a delta before it persists.
+    runnerVersion, runnerDigest, runId, records,
+    ...(cache ? { changedRecords: records, removedRecords: [], reset: true } : checkpointChanges(records, runId)),
     recoveryEvidence: { runnerInstanceId: state.identity.runnerInstanceId, normalizedSessionId: state.identity.normalizedSessionId,
       authenticatedConnectionCount: state.connectionCount,
       highestRecordedSourceSeq: state.committedEvents.reduce((highest, event) => Math.max(highest, event.sourceSeq), state.ackedSourceSeq) },
@@ -469,6 +533,15 @@ export function captureLegacyDurablePrpCheckpoint(contents: string, expected: {
     throw new Error("native_runner_checkpoint_artifact_unproven");
   }
   return decodeDurablePrpCheckpoint(captureCheckpoint(value, artifact.runnerVersion, artifact.runnerDigest).records);
+}
+
+export function inspectDurablePrpCheckpointRunner(contents: string): { version: string; digest: string } | null {
+  try {
+    const header = parseCheckpointHeader(contents);
+    return { version: header.runnerVersion, digest: header.runnerDigest };
+  } catch {
+    return null;
+  }
 }
 
 function parseCheckpointHeader(contents: string): Record<string, unknown> & {
@@ -540,7 +613,7 @@ function checkpointState(records: ReadonlyMap<string, string>) {
     .sort((a, b) => Number(a.slice(prefix.length)) - Number(b.slice(prefix.length)));
   const commandKeys = v2 ? keys("command:") : header.commands;
   const eventKeys = v2 ? keys("event:") : header.events;
-  if (!Array.isArray(commandKeys) || commandKeys.length > maxCommands
+  if (!Array.isArray(commandKeys) || commandKeys.length > maxJournalCommands
     || !Array.isArray(eventKeys) || eventKeys.length > maxCommittedEventWindow
     || commandKeys.some(key => typeof key !== "string" || !/^command:\d+$/.test(key))
     || eventKeys.some(key => typeof key !== "string" || !/^event:\d+$/.test(key))
@@ -591,7 +664,7 @@ function isUnclaimedBootstrapState(state: StoredCoreState, expected: DurableReco
       || state.commands.length !== 2 || state.commands[0]?.type !== "run.prepare"
       || state.commands[1]?.type !== "session.open"
       || state.commands.some(command => command.status !== "pending" || command.result !== null)
-      || !state.runAttachTemplate || canonicalJson(state.commands[0].payload) !== canonicalJson(state.runAttachTemplate));
+      || !state.runAttachTemplate || controllerJson(state.commands[0].payload) !== controllerJson(state.runAttachTemplate));
 }
 
 export function inspectUnclaimedBootstrapCheckpoint(
@@ -729,18 +802,19 @@ function credentialMaterial(token: string): {
 }
 
 const MAX_CANONICAL_JSON_DEPTH = 64;
-const MAX_CANONICAL_JSON_NODES = 10_000;
+const MAX_RUNNER_INPUT_JSON_NODES = 10_000;
+const MAX_CONTROLLER_JSON_NODES = maxCommandBytes;
 
 function canonicalJson(
   value: unknown,
   ancestors = new WeakSet<object>(),
-  state = { nodes: 0 },
+  state = { nodes: 0, maxNodes: MAX_RUNNER_INPUT_JSON_NODES },
   depth = 0,
 ): string {
   state.nodes += 1;
   if (
     depth > MAX_CANONICAL_JSON_DEPTH ||
-    state.nodes > MAX_CANONICAL_JSON_NODES
+    state.nodes > state.maxNodes
   ) {
     throw new Error("durable_prp_canonical_json_too_large");
   }
@@ -792,10 +866,33 @@ function canonicalJson(
   }
 }
 
-export const durableRecoveryInternals = Object.freeze({ canonicalJson });
+export const durableRecoveryInternals = Object.freeze({
+  canonicalJson,
+  controllerJson: (value: unknown) => controllerJson(value),
+  captureCheckpoint: (state: DurablePrpControlPlaneStore["state"], runnerVersion: string, runnerDigest: string,
+    cache?: CheckpointRecordCache) => captureCheckpoint(state, runnerVersion, runnerDigest, cache),
+  createCheckpointRecordCache: () => new CheckpointRecordCache(),
+});
 
 function canonicalDigest(value: unknown): string {
   return createHash("sha256").update(canonicalJson(value)).digest("hex");
+}
+
+function controllerJson(value: unknown): string {
+  return canonicalJson(value, new WeakSet<object>(), { nodes: 0, maxNodes: MAX_CONTROLLER_JSON_NODES });
+}
+
+function controllerDigest(value: unknown): string {
+  return createHash("sha256").update(controllerJson(value)).digest("hex");
+}
+
+export function runAttachToolCatalogFits(authorizedTools: Record<string, unknown>, reservedBytes = 0): boolean {
+  try {
+    return Buffer.byteLength(controllerJson(authorizedTools), "utf8") + RUN_ATTACH_ENVELOPE_BYTES + Math.max(0, reservedBytes)
+      <= maxCommandBytes;
+  } catch {
+    return false;
+  }
 }
 
 function matchesSemanticInputDigest(input: unknown, digest: unknown): boolean {
@@ -868,7 +965,7 @@ function warmTransitionReceipt(
     commandId: command.commandId,
     controllerSeq: command.controllerSeq,
     // Rust's closed Command representation serializes these optional fields.
-    commandFingerprint: canonicalDigest({
+    commandFingerprint: controllerDigest({
       ...wire,
       deadlineAt: null,
       precondition: null,
@@ -927,11 +1024,11 @@ function validStoredWarmTransition(state: StoredCoreState): boolean {
         ) &&
       (transition.phase === "activated" ||
         (state.ackedSourceSeq === expected.oldAckedSourceSeq &&
-          canonicalJson(
+          controllerJson(
             state.commands.find(
               (command) => command.commandId === expected.commandId,
             ),
-          ) === canonicalJson(transition.command)))
+          ) === controllerJson(transition.command)))
     );
   } catch {
     return false;
@@ -1016,8 +1113,8 @@ function stagedCommandMatches(staged: Pick<StagedRunAttachment, "targetIdentity"
   if (command.type !== "run.attach" || command.commandId !== staged.commandId) return false;
   const { paperclipNextAuthority, ...template } = command.payload;
   return isRecord(paperclipNextAuthority)
-    && canonicalJson(paperclipNextAuthority.identity) === canonicalJson(staged.targetIdentity)
-    && `sha256:${canonicalDigest(template)}` === staged.templateDigest;
+    && controllerJson(paperclipNextAuthority.identity) === controllerJson(staged.targetIdentity)
+    && `sha256:${controllerDigest(template)}` === staged.templateDigest;
 }
 
 function stagedAttachmentTemplate(state: StoredCoreState): Record<string, unknown> | null {
@@ -1053,7 +1150,7 @@ function validStagedRunAttachment(state: StoredCoreState, headerOnly = false): b
     && /^sha256:[0-9a-f]{64}$/.test(staged.templateDigest)
     && (headerOnly || staged.commandId !== null || (isRecord(staged.runAttachTemplate) && isRecord(staged.runAttachTemplate.provider)
       && staged.runAttachTemplate.paperclipNextAuthority === undefined
-      && `sha256:${canonicalDigest(staged.runAttachTemplate)}` === staged.templateDigest
+      && `sha256:${controllerDigest(staged.runAttachTemplate)}` === staged.templateDigest
       && Buffer.byteLength(JSON.stringify(staged.runAttachTemplate)) <= maxCommandBytes))
     && (staged.commandId === null || (typeof staged.commandId === "string" && stableIdPattern.test(staged.commandId))))) return false;
   const sourceCurrent = canonicalJson(state.identity) === canonicalJson(staged.sourceIdentity);
@@ -1117,7 +1214,7 @@ function isStoredCoreState(
     !isRecord(value.tickets) ||
     !isRecord(value.leases) ||
     !Array.isArray(commands) ||
-    commands.length > maxCommands ||
+    commands.length > maxJournalCommands ||
     !Array.isArray(events) ||
     events.length > maxCommittedEventWindow ||
     !Number.isSafeInteger(value.ackedSourceSeq) ||
@@ -1409,8 +1506,8 @@ function warmTransitionRecoveryProof(input: WarmTransitionInspectionInput): {
       !Object.entries(requested).every(
         ([key, value]) => runner[key] === value,
       ) ||
-      canonicalJson(pending.command) !==
-        canonicalJson({ ...wire, deadlineAt: null, precondition: null }) ||
+      controllerJson(pending.command) !==
+        controllerJson({ ...wire, deadlineAt: null, precondition: null }) ||
       canonicalJson(pending.result) !==
         canonicalJson(transition.expectedResult ?? transition.command.result) ||
       runner.ackedSourceSeq !==
@@ -2138,6 +2235,7 @@ export class DurablePrpControlPlane {
   #persistedRevision = -1;
   #queuedRevision = -1;
   #lastCheckpoint?: DurablePrpCheckpoint;
+  readonly #checkpointRecords = new CheckpointRecordCache();
   #publishedState?: StoredCoreState;
   #publishedStore?: DurablePrpControlPlaneStore;
   #publicationCommands = new Map<string, { record: string; command: DurableRecoveryCoreCommand }>();
@@ -2296,7 +2394,7 @@ export class DurablePrpControlPlane {
     this.#store.useExternalPersistence();
     this.#persistCheckpoint = persist;
     this.#publishedState = this.#capturePublishedState(captureCheckpoint(this.#store.state,
-      this.#expectedRunnerVersion, this.#expectedRunnerDigest));
+      this.#expectedRunnerVersion, this.#expectedRunnerDigest, this.#checkpointRecords));
     const core = this;
     this.#publishedStore = { path: this.#store.path, get state() { return core.#visibleState(); } };
   }
@@ -2307,7 +2405,7 @@ export class DurablePrpControlPlane {
       return this.#persistenceTail;
     }
     const snapshot = captureCheckpoint(this.#store.state,
-      this.#expectedRunnerVersion, this.#expectedRunnerDigest);
+      this.#expectedRunnerVersion, this.#expectedRunnerDigest, this.#checkpointRecords);
     const published = this.#capturePublishedState(snapshot);
     const revision = this.#store.revision;
     this.#queuedRevision = revision;
@@ -2626,7 +2724,7 @@ export class DurablePrpControlPlane {
         completed.command.payload;
       if (
         runAttachTemplate !== undefined &&
-        canonicalJson(runAttachTemplate) !== canonicalJson(template)
+        controllerJson(runAttachTemplate) !== controllerJson(template)
       ) {
         throw new Error(
           "Completed warm transition template conflicts with its exact command.",
@@ -2652,7 +2750,7 @@ export class DurablePrpControlPlane {
         const { paperclipNextAuthority: _boundary, ...expectedTemplate } =
           transition.command.payload;
         if (
-          canonicalJson(runAttachTemplate) !== canonicalJson(expectedTemplate)
+          controllerJson(runAttachTemplate) !== controllerJson(expectedTemplate)
         ) {
           throw new Error(
             "Warm run transition template conflicts with its exact command.",
@@ -2749,7 +2847,7 @@ export class DurablePrpControlPlane {
     if (
       existing !== undefined &&
       existing !== null &&
-      canonicalJson(existing) !== canonicalJson(runAttachTemplate)
+      controllerJson(existing) !== controllerJson(runAttachTemplate)
     ) {
       throw new Error("Durable PRP run attachment template conflicts.");
     }
@@ -2786,6 +2884,36 @@ export class DurablePrpControlPlane {
       captureCheckpoint(this.#store.state, this.#expectedRunnerVersion, this.#expectedRunnerDigest).records,
       this.#identity,
     );
+  }
+
+  expectedRunner(): { version: string; digest: string } {
+    return { version: this.#expectedRunnerVersion, digest: this.#expectedRunnerDigest };
+  }
+
+  acceptRelaunchedRunner(
+    bootstrapTicket: string,
+    runner: { version: string; digest: string },
+    parked: { version: string; digest: string } | null = { version: this.#expectedRunnerVersion, digest: this.#expectedRunnerDigest },
+  ): void {
+    this.#store.assertWritable();
+    const expected = runner.version === this.#expectedRunnerVersion && runner.digest === this.#expectedRunnerDigest;
+    if (!stableIdPattern.test(runner.version) || !runnerDigestPattern.test(runner.digest)
+      || (parked === null ? !expected : !runnerVersionCanResume(runner.version, parked.version))) {
+      throw new Error("native_runner_relaunched_build_unaccepted");
+    }
+    if (expected) return;
+    const credentialId = credentialMaterial(bootstrapTicket).credentialId;
+    const ticket = this.#store.state.tickets[credentialId];
+    if (this.activeRunnerConnectionCount() !== 0 || !ticket || ticket.usedAt !== null
+      || canonicalJson(ticket.identity) !== canonicalJson(this.#identity)
+      || ticket.runnerVersion !== this.#expectedRunnerVersion || ticket.runnerDigest !== this.#expectedRunnerDigest) {
+      throw new Error("native_runner_relaunched_build_unaccepted");
+    }
+    const candidate = structuredClone(this.#store.state);
+    candidate.tickets[credentialId] = { ...ticket, runnerVersion: runner.version, runnerDigest: runner.digest };
+    this.#store.commit(candidate);
+    this.#expectedRunnerVersion = runner.version;
+    this.#expectedRunnerDigest = runner.digest;
   }
 
   issueBootstrapTicket(ttlMs = 5_000): string {
@@ -2829,7 +2957,7 @@ export class DurablePrpControlPlane {
     if (!proof || proof.transition.receipt.transitionId !== input.transitionId || !this.#store.state.stagedRunAttachment) {
       throw new Error("Warm transition adoption snapshot proof is not authorized.");
     }
-    if (this.#store.state.warmTransition && canonicalJson(this.#store.state.warmTransition) === canonicalJson(proof.transition)) return;
+    if (this.#store.state.warmTransition && controllerJson(this.#store.state.warmTransition) === controllerJson(proof.transition)) return;
     const candidate = structuredClone(this.#store.state);
     candidate.schema = stagedCoreStateSchema;
     candidate.warmTransition = structuredClone(proof.transition);
@@ -2913,7 +3041,7 @@ export class DurablePrpControlPlane {
       && targetIdentity.runId !== existing.targetIdentity.runId)) {
       if (!validStagedRunAttachment(this.#store.state)
         || canonicalJson(existing.targetIdentity) !== canonicalJson(targetIdentity)
-        || canonicalJson(stagedAttachmentTemplate(this.#store.state)) !== canonicalJson(runAttachTemplate)) {
+        || controllerJson(stagedAttachmentTemplate(this.#store.state)) !== controllerJson(runAttachTemplate)) {
         throw new Error("Staged run attachment conflicts with its durable intent.");
       }
       return;
@@ -2922,7 +3050,7 @@ export class DurablePrpControlPlane {
     candidate.schema = stagedCoreStateSchema;
     candidate.stagedRunAttachment = { sourceIdentity: structuredClone(candidate.identity),
       targetIdentity: structuredClone(targetIdentity), runAttachTemplate: structuredClone(runAttachTemplate),
-      templateDigest: `sha256:${canonicalDigest(runAttachTemplate)}`, commandId: null };
+      templateDigest: `sha256:${controllerDigest(runAttachTemplate)}`, commandId: null };
     if (!validStagedRunAttachment(candidate)) throw new Error("Staged run attachment binding is invalid.");
     this.#store.commit(candidate);
   }
@@ -2942,7 +3070,7 @@ export class DurablePrpControlPlane {
       && !(type === "run.attach" && isRecord(payload.paperclipNextAuthority)
         && isRecord(payload.paperclipNextAuthority.identity)
         && payload.paperclipNextAuthority.identity.runId === authorityRunId)
-      && !(prior && prior.status !== "pending" && prior.type === type && canonicalJson(prior.payload) === canonicalJson(payload))) {
+      && !(prior && prior.status !== "pending" && prior.type === type && controllerJson(prior.payload) === controllerJson(payload))) {
       throw new Error("native_runner_source_attachment_pending");
     }
     const staged = this.#store.state.stagedRunAttachment;
@@ -2954,7 +3082,7 @@ export class DurablePrpControlPlane {
         const { paperclipNextAuthority, ...template } = payload;
         if (!isRecord(paperclipNextAuthority)
           || canonicalJson(paperclipNextAuthority.identity) !== canonicalJson(staged.targetIdentity)
-          || `sha256:${canonicalDigest(template)}` !== staged.templateDigest
+          || `sha256:${controllerDigest(template)}` !== staged.templateDigest
           || (staged.commandId !== null && staged.commandId !== commandId)) throw new Error("Staged run attachment command conflicts.");
       } else if (!stagedTargetActivated(this.#store.state) && !["runner.drain", "session.open", "session.snapshot", "turn.stop", "runner.suspend", "session.close", "semantic_tool.result"].includes(type)) {
         throw new Error("Staged run attachment permits recovery maintenance only.");
@@ -2965,7 +3093,7 @@ export class DurablePrpControlPlane {
       if (
         commandId === transition.command.commandId &&
         type === "run.attach" &&
-        canonicalJson(payload) === canonicalJson(transition.command.payload)
+        controllerJson(payload) === controllerJson(transition.command.payload)
       )
         return transition.command;
       throw new Error(
@@ -3000,7 +3128,7 @@ export class DurablePrpControlPlane {
       if (existing !== undefined) {
         if (
           existing.type !== type ||
-          canonicalJson(existing.payload) !== canonicalJson(payload)
+          controllerJson(existing.payload) !== controllerJson(payload)
         ) {
           throw new Error(
             "Durable PRP command replay conflicts with persisted state.",
@@ -3031,11 +3159,14 @@ export class DurablePrpControlPlane {
       controllerSeq,
       type,
       issuedAt: new Date().toISOString(),
-      payload,
+      // The journal owns its copy: checkpoints reuse a command's JSON while
+      // its fields keep the same values, so a caller must not edit it later.
+      payload: structuredClone(payload),
       status: "pending",
       result: null,
     };
-    if (this.#store.state.commands.length >= maxCommands)
+    const journalLength = this.#store.state.commands.length;
+    if (journalLength >= maxJournalCommands || (journalLength >= maxCommands && !retirementCommandTypes.has(type)))
       throw new CommandJournalLimitError("command_journal_full");
     if (Buffer.byteLength(JSON.stringify(command)) > maxCommandBytes)
       throw new CommandJournalLimitError("command_payload_too_large");
@@ -4739,6 +4870,7 @@ export class DurablePrpControlPlane {
             queueResult(outcome.result, outcome.isError === true),
           )
           .catch((error: unknown) => {
+            if (error instanceof SemanticToolHandedOffError) return;
             if (error instanceof SemanticToolNotDispatchedError) {
               queueResult({ error: {
                 code: "semantic_tool_not_dispatched",
@@ -4784,8 +4916,7 @@ const runnerPlatformEnvironmentKeys = [
   "HTTPS_PROXY",
   "NO_PROXY",
   "ALL_PROXY",
-  "SSL_CERT_FILE",
-  "SSL_CERT_DIR",
+  ...CERTIFICATE_ENVIRONMENT_KEYS,
   "RUST_BACKTRACE",
 ] as const;
 
@@ -4807,7 +4938,12 @@ const runnerExplicitProviderEnvironmentKeys = [
   "CODEX_API_KEY",
   "PAPERCLIP_ACPX_CODEX_AUTH_JSON_SECRET",
   "PAPERCLIP_ACPX_GROK_AUTH_JSON_SECRET",
+  "PAPERCLIP_ACPX_AUTH_JSON_FILE",
   "PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET",
+  "GEMINI_API_KEY",
+  "GOOGLE_GENERATIVE_AI_API_KEY",
+  "GROQ_API_KEY",
+  "OPENCODE_API_KEY",
   "XAI_API_KEY",
   "AWS_REGION",
   "AWS_DEFAULT_REGION",
@@ -4819,7 +4955,10 @@ const runnerExplicitProviderEnvironmentKeys = [
   "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
   "PAPERCLIP_OPENCODE_PERMISSION_MODE",
   "PAPERCLIP_OPENCODE_RUNTIME_DIR",
+  "PAPERCLIP_RUNNER_HARNESS_STATE_DIR",
   "PAPERCLIP_OPENCODE_PERFORMANCE_DIAGNOSTICS",
+  "PAPERCLIP_OPENROUTER_PROXY_URL",
+  "PAPERCLIP_OPENROUTER_PROXY_TOKEN",
   "PAPERCLIP_CURSOR_CLOUD_CONFIG_PATH",
   "PAPERCLIP_CURSOR_CLOUD_ARTIFACT_ROOT",
   "PAPERCLIP_CURSOR_CLOUD_RELAY_SOCKET_PATH",
@@ -4829,9 +4968,6 @@ const runnerExplicitProviderEnvironmentKeys = [
   "PAPERCLIP_RUNNER_INSTANCE_ID",
   "PAPERCLIP_RUN_ID",
   "PAPERCLIP_NORMALIZED_SESSION_ID",
-  "PAPERCLIP_NATIVE_MCP_NAME",
-  "PAPERCLIP_NATIVE_MCP_URL",
-  "PAPERCLIP_NATIVE_MCP_TOKEN",
   "PAPERCLIP_NATIVE_MCP_STDIO",
   "PAPERCLIP_NATIVE_MCP_PROXY",
   "PAPERCLIP_NATIVE_RUNTIME_CONTEXT_PATH",
